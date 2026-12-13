@@ -2007,6 +2007,14 @@
       "clones_uniques": 139,
       "views_total": 21,
       "views_uniques": 11
+    },
+    {
+      "snapshot_date": "2026-12-13",
+      "window_days": 14,
+      "clones_total": 237,
+      "clones_uniques": 139,
+      "views_total": 21,
+      "views_uniques": 11
     }
   ],
   "totals": {
