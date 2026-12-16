@@ -2039,6 +2039,14 @@
       "clones_uniques": 138,
       "views_total": 24,
       "views_uniques": 12
+    },
+    {
+      "snapshot_date": "2026-12-16",
+      "window_days": 14,
+      "clones_total": 256,
+      "clones_uniques": 138,
+      "views_total": 24,
+      "views_uniques": 12
     }
   ],
   "totals": {
