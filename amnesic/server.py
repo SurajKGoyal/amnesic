@@ -124,9 +124,17 @@ def db_get_schema(
         force_refresh: Bypass cache and fetch fresh schema from the database.
 
     Returns:
-        {table, connection, columns (with annotations merged in), table_description,
-         table_deprecated, table_deprecated_reason,
+        {table, connection, columns (with annotations and optional
+         is_primary_key/is_indexed flags)[, primary_key][, indexes],
+         table_description, table_deprecated, table_deprecated_reason,
          cached, cached_at, cache_age_days[, stale][, hint]}
+        primary_key (list of column names in key order) and indexes (list of
+        {name, columns, unique[, partial][, has_expressions]}) are returned
+        when available (currently SQLite); an empty list [] means confirmed
+        none, while absence means metadata is unknown (legacy cache before
+        force_refresh=True or a driver that does not fetch them yet).
+        Partial indexes include partial: true and do not set column-level
+        is_indexed; expression slots appear as null with has_expressions: true.
         table_deprecated: true means the table was retired with db_deprecate —
         avoid building new queries on it; the reason says what replaced it.
         cached_at is when the schema was cached (the current time on a fresh
