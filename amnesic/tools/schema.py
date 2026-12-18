@@ -208,12 +208,19 @@ def _fetch_schema_from_db(
             rows = result.fetchall()
             columns = []
             for row in rows:
-                columns.append({
+                # PRAGMA table_info returns (cid, name, type, notnull, dflt_value, pk).
+                # pk is 0 for non-PK columns, or 1..N giving 1-based PK order.
+                pk_pos = int(row[5] or 0)
+                col: dict = {
                     "column_name": row[1],   # name
                     "data_type": row[2],     # type
                     "is_nullable": "YES" if not row[3] else "NO",  # notnull (inverted)
                     "max_length": None,
-                })
+                    "pk_position": pk_pos,
+                }
+                if pk_pos > 0:
+                    col["is_primary_key"] = True
+                columns.append(col)
             return columns
 
         if driver == "mssql":
@@ -259,6 +266,84 @@ def _fetch_schema_from_db(
             }
             for row in rows
         ]
+
+
+def _fetch_indexes_from_db(
+    table: str, conn_cfg: ConnectionConfig
+) -> list[dict] | None:
+    """Fetch index metadata for a table from the live database (no cache).
+
+    Returns a list of index dicts for drivers that support index introspection
+    (currently SQLite), or None for drivers where index fetching is not yet
+    implemented so callers can distinguish unknown metadata from an empty list.
+    """
+    driver = conn_cfg.driver.lower()
+    if driver != "sqlite":
+        return None
+
+    engine = get_engine(conn_cfg)
+    _, _, _, table_name = normalize_fqn(table, conn_cfg)
+    validate_identifier(table_name, "table")
+
+    with safe_connect(engine, conn_cfg) as conn_db:
+        # PRAGMA doesn't support parameterized table names — identifier validated above.
+        idx_rows = conn_db.execute(
+            text(f"PRAGMA index_list({table_name})")
+        ).fetchall()
+
+        indexes: list[dict] = []
+        for row in idx_rows:
+            # PRAGMA index_list returns (seq, name, unique, origin, partial).
+            idx_name = row[1]
+            is_unique = bool(row[2])
+            origin = row[3]
+            is_partial = bool(row[4])
+
+            # Skip SQLite's internal autoindexes backing PRIMARY KEY constraints
+            # (non-integer / composite PKs): PKs are already surfaced in
+            # primary_key, and INTEGER PRIMARY KEY creates no index_list entry.
+            if origin == "pk":
+                continue
+
+            # Use SQLite's table-valued pragma_index_info with a bound parameter
+            # instead of string interpolation: immune to SQL injection and safely
+            # handles valid quoted index names (hyphens, spaces, embedded quotes).
+            info_rows = conn_db.execute(
+                text(
+                    "SELECT seqno, cid, name "
+                    "FROM pragma_index_info(:index_name) "
+                    "ORDER BY seqno"
+                ),
+                {"index_name": idx_name},
+            ).fetchall()
+
+            cols: list[str | None] = []
+            has_expressions = False
+            for _, cid, col_name in info_rows:
+                if cid == -2:
+                    # Expression slot in index key — preserve exact position with None
+                    # (JSON null) so it cannot collide with any real column name.
+                    cols.append(None)
+                    has_expressions = True
+                elif cid >= 0 and col_name is not None:
+                    cols.append(col_name)
+
+            if not cols:
+                continue
+
+            entry: dict = {
+                "name": idx_name,
+                "columns": cols,
+                "unique": is_unique,
+            }
+            if is_partial:
+                entry["partial"] = True
+            if has_expressions:
+                entry["has_expressions"] = True
+            indexes.append(entry)
+
+    indexes.sort(key=lambda item: item["name"])
+    return indexes
 
 
 def fetch_all_table_fqns_from_db(conn_cfg: ConnectionConfig) -> set[str]:
@@ -386,8 +471,9 @@ def db_get_schema(
         force_refresh: Skip the cache and fetch fresh from the database.
 
     Returns:
-        {table, connection, columns (with annotations), table_description,
-         table_deprecated, table_deprecated_reason,
+        {table, connection, columns (with annotations and optional
+         is_primary_key/is_indexed flags)[, primary_key][, indexes],
+         table_description, table_deprecated, table_deprecated_reason,
          cached, cached_at, cache_age_days[, stale][, hint]}
         The public contract for the cache fields is the db_get_schema tool
         description in server.py (what the model sees); see _cache_info for
@@ -399,14 +485,60 @@ def db_get_schema(
     fqn, _, _, _ = normalize_fqn(table, conn_cfg)
     store = get_store(conn_cfg.name)
 
-    cached_columns, stamp = (
-        (None, None) if force_refresh else store.get_cached_schema_with_stamp(fqn)
+    cached_columns, primary_key, indexes, stamp = (
+        (None, None, None, None)
+        if force_refresh
+        else store.get_cached_schema_full(fqn)
     )
     cached = cached_columns is not None
 
     if not cached:
-        columns = _fetch_schema_from_db(table, conn_cfg)
-        stamp = store.save_cached_schema(fqn, columns)
+        raw_columns = _fetch_schema_from_db(table, conn_cfg)
+        if raw_columns:
+            if any(c.get("pk_position") is not None for c in raw_columns):
+                pk_cols = sorted(
+                    (c for c in raw_columns if (c.get("pk_position") or 0) > 0),
+                    key=lambda c: c["pk_position"],
+                )
+                primary_key = [c["column_name"] for c in pk_cols]
+            else:
+                primary_key = None
+
+            indexes = _fetch_indexes_from_db(table, conn_cfg)
+
+            # Mark columns covered by full (non-partial) indexes; expression
+            # slots (None) are excluded because they do not directly index a
+            # bare column. Match SQLite's returned column names directly rather
+            # than via .lower() so distinct Unicode identifiers are not merged.
+            indexed_cols: set[str] = set()
+            if indexes is not None:
+                for idx in indexes:
+                    if idx.get("partial"):
+                        continue
+                    for col_name in idx.get("columns", []):
+                        if col_name is not None:
+                            indexed_cols.add(col_name)
+
+            columns_for_cache: list[dict] = []
+            columns = []
+            for col in raw_columns:
+                cache_col = dict(col)
+                if (
+                    indexes is not None
+                    and col.get("column_name") in indexed_cols
+                ):
+                    cache_col["is_indexed"] = True
+                columns_for_cache.append(cache_col)
+                columns.append(
+                    {k: v for k, v in cache_col.items() if k != "pk_position"}
+                )
+
+            stamp = store.save_cached_schema(fqn, columns_for_cache, indexes=indexes)
+        else:
+            columns = []
+            primary_key = None
+            indexes = None
+            stamp = store.save_cached_schema(fqn, [])
     else:
         columns = cached_columns
 
@@ -414,15 +546,22 @@ def db_get_schema(
 
     cache = _cache_info(cached, stamp, _resolve_schema_ttl_days(conn_cfg))
 
-    return {
+    response: dict = {
         "table": fqn,
         "connection": conn_cfg.name,
         "columns": merged["columns"],
+    }
+    if primary_key is not None:
+        response["primary_key"] = primary_key
+    if indexes is not None:
+        response["indexes"] = indexes
+    response.update({
         "table_description": merged["table_description"],
         "table_deprecated": merged["table_deprecated"],
         "table_deprecated_reason": merged["table_deprecated_reason"],
         **cache,
-    }
+    })
+    return response
 
 
 def db_list_tables(connection: str | None = None) -> dict:
