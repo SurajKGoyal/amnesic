@@ -31,9 +31,32 @@ CREATE TABLE IF NOT EXISTS schema_cache (
     -- (the going-forward standard for this store); the legacy bare
     -- datetime('now') form is read compatibly and slated for migration.
     cached_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- NULL = unknown (legacy cache row or driver without PK fetch);
+    -- 0 = confirmed non-PK; 1+ = 1-based position in single/composite PK.
+    pk_position INTEGER,
+    -- NULL = unknown (legacy cache row or driver without index fetch);
+    -- 0 = confirmed not covered by a full index; 1 = covered by a full index.
+    is_indexed  INTEGER,
     PRIMARY KEY (table_fqn, column_name)
 );
 """
+
+_CREATE_SCHEMA_INDEX_CACHE = """
+CREATE TABLE IF NOT EXISTS schema_index_cache (
+    table_fqn       TEXT NOT NULL,
+    index_name      TEXT NOT NULL,
+    columns         TEXT NOT NULL,
+    is_unique       INTEGER NOT NULL DEFAULT 0,
+    is_partial      INTEGER NOT NULL DEFAULT 0,
+    has_expressions INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (table_fqn, index_name)
+);
+"""
+
+_SCHEMA_CACHE_METADATA_COLUMNS = (
+    ("pk_position", "INTEGER"),
+    ("is_indexed", "INTEGER"),
+)
 
 _CREATE_TABLE_KNOWLEDGE = """
 CREATE TABLE IF NOT EXISTS table_knowledge (
@@ -153,6 +176,7 @@ class KnowledgeStore:
             # writes queue rather than error.
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute(_CREATE_SCHEMA_CACHE)
+            self._conn.execute(_CREATE_SCHEMA_INDEX_CACHE)
             self._conn.execute(_CREATE_TABLE_KNOWLEDGE)
             self._conn.execute(_CREATE_COLUMN_KNOWLEDGE)
             self._conn.execute(_CREATE_TABLE_RELATIONSHIPS)
@@ -167,6 +191,10 @@ class KnowledgeStore:
             # add a non-constant DEFAULT, so old rows keep NULL (reported as
             # unknown age rather than pretending to be fresh).
             self._migrate_schema_cache_cached_at()
+            # v0.3 migration (#11): add pk_position and is_indexed to
+            # schema_cache. Migrated rows keep NULL so callers can distinguish
+            # unknown legacy cache metadata from confirmed empty PKs/indexes.
+            self._migrate_schema_cache_pk_and_indexes()
             # One-time migration: lowercase existing column_name values so future
             # lookups (which always lowercase) match annotations saved before
             # the v0.1.11 case-insensitivity fix.
@@ -264,6 +292,57 @@ class KnowledgeStore:
         if "cached_at" not in existing:
             self._conn.execute("ALTER TABLE schema_cache ADD COLUMN cached_at TEXT")
 
+    def _migrate_schema_cache_pk_and_indexes(self) -> None:
+        """Idempotently add pk_position and is_indexed to schema_cache.
+
+        Assumes the caller holds self._lock. Stores created before PK/index
+        caching lack these columns; migrated rows stay NULL so callers treat
+        their PK/index metadata as unknown rather than empty.
+        """
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(schema_cache)").fetchall()
+        }
+        for col_name, col_decl in _SCHEMA_CACHE_METADATA_COLUMNS:
+            if col_name not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE schema_cache ADD COLUMN {col_name} {col_decl}"
+                )
+
+    @staticmethod
+    def _row_to_cached_column(row: sqlite3.Row) -> dict[str, Any]:
+        """Convert a schema_cache row to a public column dict.
+
+        Only emits is_primary_key / is_indexed when true so legacy rows
+        (NULL) and non-key/non-indexed columns stay compact and compatible.
+        """
+        col: dict[str, Any] = {
+            "column_name": row["column_name"],
+            "data_type": row["data_type"],
+            "is_nullable": row["is_nullable"],
+            "max_length": row["max_length"],
+        }
+        pk_pos = row["pk_position"]
+        if pk_pos is not None and pk_pos > 0:
+            col["is_primary_key"] = True
+        if row["is_indexed"] == 1:
+            col["is_indexed"] = True
+        return col
+
+    @staticmethod
+    def _row_to_cached_index(row: sqlite3.Row) -> dict[str, Any]:
+        """Convert a schema_index_cache row to a public index dict."""
+        entry: dict[str, Any] = {
+            "name": row["index_name"],
+            "columns": json.loads(row["columns"] or "[]"),
+            "unique": bool(row["is_unique"]),
+        }
+        if row["is_partial"]:
+            entry["partial"] = True
+        if row["has_expressions"]:
+            entry["has_expressions"] = True
+        return entry
+
     # ------------------------------------------------------------------
     # Schema cache
     # ------------------------------------------------------------------
@@ -273,14 +352,15 @@ class KnowledgeStore:
         key = table_fqn.lower().strip()
         with self._lock:
             cur = self._conn.execute(
-                "SELECT column_name, data_type, is_nullable, max_length "
+                "SELECT column_name, data_type, is_nullable, max_length, "
+                "pk_position, is_indexed "
                 "FROM schema_cache WHERE table_fqn = ? ORDER BY rowid",
                 (key,),
             )
             rows = cur.fetchall()
         if not rows:
             return None
-        return [dict(r) for r in rows]
+        return [self._row_to_cached_column(r) for r in rows]
 
     def get_cached_schema_with_stamp(
         self, table_fqn: str
@@ -297,18 +377,72 @@ class KnowledgeStore:
         key = table_fqn.lower().strip()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT column_name, data_type, is_nullable, max_length, cached_at "
+                "SELECT column_name, data_type, is_nullable, max_length, "
+                "cached_at, pk_position, is_indexed "
                 "FROM schema_cache WHERE table_fqn = ? ORDER BY rowid",
                 (key,),
             ).fetchall()
         if not rows:
             return None, None
         stamps = [r["cached_at"] for r in rows if r["cached_at"]]
-        columns = [
-            {k: r[k] for k in ("column_name", "data_type", "is_nullable", "max_length")}
-            for r in rows
-        ]
+        columns = [self._row_to_cached_column(r) for r in rows]
         return columns, max(stamps) if stamps else None
+
+    def get_cached_schema_full(
+        self, table_fqn: str
+    ) -> tuple[
+        list[dict[str, Any]] | None,
+        list[str] | None,
+        list[dict[str, Any]] | None,
+        str | None,
+    ]:
+        """Return (columns, primary_key, indexes, cached_at) in ONE locked read.
+
+        Distinguishes unknown metadata (None — e.g. legacy pre-migration rows
+        or drivers that do not yet collect PK/index metadata) from confirmed
+        empty metadata ([] — checked live DB and found no PK / no indexes).
+        """
+        key = table_fqn.lower().strip()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT column_name, data_type, is_nullable, max_length, "
+                "cached_at, pk_position, is_indexed "
+                "FROM schema_cache WHERE table_fqn = ? ORDER BY rowid",
+                (key,),
+            ).fetchall()
+            if not rows:
+                return None, None, None, None
+
+            has_index_meta = any(r["is_indexed"] is not None for r in rows)
+            idx_rows = (
+                self._conn.execute(
+                    "SELECT index_name, columns, is_unique, is_partial, has_expressions "
+                    "FROM schema_index_cache WHERE table_fqn = ? ORDER BY index_name",
+                    (key,),
+                ).fetchall()
+                if has_index_meta
+                else []
+            )
+
+        stamps = [r["cached_at"] for r in rows if r["cached_at"]]
+        columns = [self._row_to_cached_column(r) for r in rows]
+
+        if any(r["pk_position"] is not None for r in rows):
+            pk_rows = sorted(
+                (r for r in rows if r["pk_position"] is not None and r["pk_position"] > 0),
+                key=lambda r: r["pk_position"],
+            )
+            primary_key: list[str] | None = [r["column_name"] for r in pk_rows]
+        else:
+            primary_key = None
+
+        indexes: list[dict[str, Any]] | None = (
+            [self._row_to_cached_index(r) for r in idx_rows]
+            if has_index_meta
+            else None
+        )
+
+        return columns, primary_key, indexes, (max(stamps) if stamps else None)
 
     def get_schema_cache_timestamp(self, table_fqn: str) -> str | None:
         """Return the newest cached_at stamp for a table's cached schema.
@@ -325,42 +459,97 @@ class KnowledgeStore:
             ).fetchone()
         return row["stamp"] if row and row["stamp"] else None
 
-    def save_cached_schema(self, table_fqn: str, columns: list[dict[str, Any]]) -> str | None:
-        """Replace all cached columns for a table; return the cached_at stamp written.
+    def save_cached_schema(
+        self,
+        table_fqn: str,
+        columns: list[dict[str, Any]],
+        indexes: list[dict[str, Any]] | None = None,
+    ) -> str | None:
+        """Replace all cached columns (and optional indexes) for a table.
 
-        Returning the stamp saves callers a read-back. None when there were no
-        columns to write (nothing is cached, so there is no age to report).
+        Returns the cached_at stamp written, or None when there were no columns
+        to write (nothing is cached, so there is no age to report).
+
+        Passing ``indexes=None`` (the default) records index metadata as
+        unknown (``is_indexed = NULL``) so legacy callers and drivers without
+        index introspection never misreport an empty index list. Passing
+        ``indexes=[]`` records that the live DB was checked and has no indexes.
         """
         key = table_fqn.lower().strip()
-        params = [
-            (
+        params = []
+        for col in columns:
+            if col.get("pk_position") is not None:
+                pk_pos: int | None = int(col["pk_position"])
+            elif col.get("is_primary_key") is not None:
+                pk_pos = 1 if col["is_primary_key"] else 0
+            else:
+                pk_pos = None
+
+            if col.get("is_indexed") is not None:
+                is_idx: int | None = 1 if col["is_indexed"] else 0
+            elif indexes is not None:
+                is_idx = 0
+            else:
+                is_idx = None
+
+            params.append((
                 key,
                 col.get("column_name", col.get("name", "")),
                 col.get("data_type", col.get("type", "")),
                 col.get("is_nullable", ""),
                 col.get("max_length") if col.get("max_length") is not None else None,
+                pk_pos,
+                is_idx,
+            ))
+
+        index_params = [
+            (
+                key,
+                idx["name"],
+                json.dumps(idx.get("columns", [])),
+                1 if idx.get("unique") else 0,
+                1 if idx.get("partial") else 0,
+                1 if idx.get("has_expressions") else 0,
             )
-            for col in columns
+            for idx in (indexes or [])
         ]
+
         with self._lock:
-            self._conn.execute(
-                "DELETE FROM schema_cache WHERE table_fqn = ?", (key,)
-            )
-            stamp = None
-            if params:
-                # Stamp explicitly (not via the column DEFAULT) so the format
-                # is pinned here regardless of how the table was created:
-                # UTC ISO-8601 with a trailing Z. Computed once so every row
-                # and the return value agree.
-                stamp = self._conn.execute(
-                    "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
-                ).fetchone()[0]
-                self._conn.executemany(
-                    "INSERT INTO schema_cache (table_fqn, column_name, data_type, is_nullable, max_length, cached_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    [(*p, stamp) for p in params],
+            try:
+                self._conn.execute(
+                    "DELETE FROM schema_cache WHERE table_fqn = ?", (key,)
                 )
-            self._conn.commit()
+                self._conn.execute(
+                    "DELETE FROM schema_index_cache WHERE table_fqn = ?", (key,)
+                )
+                stamp = None
+                if params:
+                    # Stamp explicitly (not via the column DEFAULT) so the format
+                    # is pinned here regardless of how the table was created:
+                    # UTC ISO-8601 with a trailing Z. Computed once so every row
+                    # and the return value agree.
+                    stamp = self._conn.execute(
+                        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+                    ).fetchone()[0]
+                    self._conn.executemany(
+                        "INSERT INTO schema_cache "
+                        "(table_fqn, column_name, data_type, is_nullable, max_length, "
+                        "cached_at, pk_position, is_indexed) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [(*p[:5], stamp, p[5], p[6]) for p in params],
+                    )
+                    if index_params:
+                        self._conn.executemany(
+                            "INSERT INTO schema_index_cache "
+                            "(table_fqn, index_name, columns, is_unique, "
+                            "is_partial, has_expressions) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            index_params,
+                        )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return stamp
 
     # ------------------------------------------------------------------
@@ -1117,6 +1306,7 @@ class KnowledgeStore:
                 self._conn.execute("DELETE FROM table_knowledge")
                 self._conn.execute("DELETE FROM table_relationships")
                 self._conn.execute("DELETE FROM schema_cache")
+                self._conn.execute("DELETE FROM schema_index_cache")
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
