@@ -610,6 +610,10 @@
       "2026-12-31": {
         "count": 18,
         "uniques": 13
+      },
+      "2027-01-01": {
+        "count": 30,
+        "uniques": 21
       }
     },
     "views": {
@@ -1218,6 +1222,10 @@
         "uniques": 3
       },
       "2026-12-31": {
+        "count": 1,
+        "uniques": 1
+      },
+      "2027-01-01": {
         "count": 1,
         "uniques": 1
       }
@@ -2319,13 +2327,21 @@
       "clones_uniques": 152,
       "views_total": 36,
       "views_uniques": 13
+    },
+    {
+      "snapshot_date": "2027-01-02",
+      "window_days": 14,
+      "clones_total": 316,
+      "clones_uniques": 163,
+      "views_total": 24,
+      "views_uniques": 11
     }
   ],
   "totals": {
-    "days_recorded": 152,
-    "clones_all_time": 2482,
-    "views_all_time": 439,
+    "days_recorded": 153,
+    "clones_all_time": 2512,
+    "views_all_time": 440,
     "first_day": "2026-08-02",
-    "last_day": "2026-12-31"
+    "last_day": "2027-01-01"
   }
 }
